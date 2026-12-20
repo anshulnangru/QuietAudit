@@ -58,6 +58,10 @@ FRONT = (
     T("reclassify", ("triage", "exceptions", "open", "on_hold"), "verifying", WORK, reason=True, label="Change type"),
 )
 
+# The answer to an auditor's return, or a retry when a source that was down is back. The checks run again, so a real
+# finding still holds the case.
+RESUBMIT = T("resubmit", ("exceptions",), "verifying", WORK, reason=True, label="Check again and resubmit")
+
 INVOICE_CHECKS = ("DUPLICATE_EXACT", "DUPLICATE_SUSPECT", "SANCTIONS_HIT", "SANCTIONS_POSSIBLE", "UNKNOWN_SUPPLIER",
                   "NO_PO", "QTY_OVER_RECEIVED", "PRICE_OVER_CONTRACT", "ARITHMETIC_ERROR", "CONTRACT_EXPIRED",
                   "PAYMENT_TERMS_MISMATCH", "BANK_DETAILS_CHANGED", "SUSPICIOUS_CONTENT", "MISSING_DATA",
@@ -70,7 +74,7 @@ PAYMENT_REQUEST = Workflow(
         "received": "Document arrived; checks not started.",
         "triage": "Type unclear: a person must say what this is.",
         "verifying": "Checks are running against PO, goods received, contract, prices, arithmetic and terms.",
-        "exceptions": "One or more checks failed. Correct the data, dispute with the supplier, waive (manager) or reject.",
+        "exceptions": "A check failed or the auditor returned it. Correct, resubmit, dispute, waive (manager) or reject.",
         "disputed": "Price or quantity disputed with the supplier; waiting for a credit note or corrected invoice.",
         "form_review": "Checks passed; some form fields were read with low confidence and need a person to confirm.",
         "pre_audit": "The pre-audit agent is writing its evidence summary.",
@@ -90,6 +94,7 @@ PAYMENT_REQUEST = Workflow(
         T("pre_audit_done", ("pre_audit",), "awaiting_audit", SYSTEM),
         T("correct", OPEN_COMMON + ("approved", "payment_queued", "triage"), "verifying", WORK, reason=True,
           label="Correct a field"),
+        RESUBMIT,
         T("dispute", ("exceptions",), "disputed", WORK, reason=True, label="Dispute with supplier"),
         T("resolve_dispute", ("disputed",), "verifying", WORK, reason=True, label="Dispute resolved"),
         T("waive", ("exceptions",), "verifying", WAIVE, reason=True, guards=("soft_only",), label="Waive finding"),
@@ -122,7 +127,7 @@ RETURN = Workflow(
     states={
         "received": "Document arrived.", "triage": "Type unclear: a person must say what this is.",
         "verifying": "Checking the original invoice or PO line, quantities against goods received, and arithmetic.",
-        "exceptions": "A check failed. Correct, reject or (manager) waive.",
+        "exceptions": "A check failed or the auditor returned it. Correct, resubmit, reject or (manager) waive.",
         "awaiting_goods": "Warehouse must confirm the returned goods arrived (or that none are expected).",
         "pre_audit": "The pre-audit agent is writing its evidence summary.",
         "awaiting_audit": "Ready for an auditor.", "approved": "Auditor approved.",
@@ -141,6 +146,7 @@ RETURN = Workflow(
         T("pre_audit_done", ("pre_audit",), "awaiting_audit", SYSTEM),
         T("correct", OPEN_COMMON + ("approved", "payment_queued", "triage"), "verifying", WORK, reason=True,
           label="Correct a field"),
+        RESUBMIT,
         T("waive", ("exceptions",), "verifying", WAIVE, reason=True, guards=("soft_only",), label="Waive finding"),
         T("reject", ("exceptions", "awaiting_goods", "triage", "on_hold"), "rejected", WORK, reason=True, label="Reject"),
         T("audit_approve", ("awaiting_audit",), "approved", AUDIT, guards=("human", "sod_audit", "clean", "fresh_checks"),

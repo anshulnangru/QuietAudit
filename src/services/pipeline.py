@@ -27,7 +27,8 @@ log = logging.getLogger("pipeline")
 @events.handler("case.entered")
 def on_entered(svc, conn, ev):
     case = C.load(conn, ev["case_id"], lock=True)
-    if case["version"] != ev["payload"]["version"]:
+    if conn.execute("select 1 from event where case_id = %s and type = 'case.entered' and id > %s limit 1",
+                    (case["case_id"], ev["id"])).fetchone():
         return  # the case moved on before this step ran; the newer state has its own event
     state = case["state"]
     if state == "received":
@@ -41,7 +42,8 @@ def on_entered(svc, conn, ev):
     elif state == "pre_audit":
         from agents.pre_audit import run as pre_audit
         out = pre_audit(conn, case)
-        C.system_transition(conn, case, "pre_audit_done", None, {"agent_run": out["run_id"], "summary": out["summary"]})
+        C.system_transition(conn, case, "pre_audit_done", None, {"agent_run": out["run_id"], "summary": out["summary"],
+                                                                "narrative": out["narrative"]})
     elif state == "approved" and C.wf(case).get("approved", "queue_payment"):
         _queue_payment(conn, case)
     _connector_steps(svc, conn, case)

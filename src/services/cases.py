@@ -17,11 +17,14 @@ from core.models import Invoice
 from core.policy import CODES
 from core.models import Severity
 from services import events
+from services.rbac import HUMAN_ROLES
 from services.runtime import AppError, Ctx
-from workflow.definitions import CLASSES, CLOSE, SYSTEM, WORKFLOWS, T, Workflow
+from workflow.definitions import AUDIT, CLASSES, CLOSE, PO_APPROVE, RELEASE, SYSTEM, WORK, WORKFLOWS, T, Workflow
 
 SOD_WORK_ACTIONS = ("correct", "waive", "dispute", "resolve_dispute", "confirm_form", "reclassify", "retry", "reopen", "reject",
-                    "goods_confirmed")
+                    "goods_confirmed", "resubmit")
+# Steps that wait for one sign-off: only people who may give it can be assigned.
+SIGN_OFF = {"awaiting_audit": AUDIT, "payment_queued": RELEASE, "awaiting_approval": PO_APPROVE}
 # Permissions that sign something off or override a control: only ever a signed-in person, whatever a token's scopes say.
 HUMAN_ONLY = {"audit.decide", "payment.release", "po.approve", "finding.waive", "case.reopen", "ticket.close"}
 INVOICE_FIELDS = {"supplier_name", "invoice_number", "invoice_date", "po_ref", "payment_terms_days", "currency", "tax_rate",
@@ -102,6 +105,35 @@ def record_event(conn, tenant, case_id, actor, actor_kind, action, from_state, t
                   Jsonb(json.loads(json.dumps(data or {}, default=str)))))
 
 
+def workers_on(conn, case: dict) -> set[str]:
+    return {r["actor"] for r in conn.execute("select distinct actor from case_event where case_id = %s and action = any(%s)",
+                                             (case["case_id"], list(SOD_WORK_ACTIONS)))}
+
+
+def preparers(conn, case: dict) -> set[str]:
+    """Everyone who uploaded or worked on the case: none of them may approve it."""
+    up = conn.execute("select ingested_by from document where document_id = %s", (case["document_id"],)).fetchone()
+    return workers_on(conn, case) | ({up["ingested_by"]} if up else set())
+
+
+def step_permissions(case: dict) -> set[str]:
+    """The permissions that let a person do the current step (none while the system is working)."""
+    s = case["state"]
+    return {SIGN_OFF[s]} if s in SIGN_OFF else {t.by for t in wf(case).allowed(s) if t.by != SYSTEM}
+
+
+def can_assign(p, case: dict) -> bool:
+    return WORK in p.scopes or bool(step_permissions(case) & p.scopes)
+
+
+def assignees(conn, case: dict) -> list[dict]:
+    """Active people who can do the current step; for a sign-off, not the people who prepared the case."""
+    need, barred = step_permissions(case), preparers(conn, case) if case["state"] in SIGN_OFF else set()
+    return [{"user_id": u["user_id"], "display_name": u["display_name"]} for u in conn.execute(
+                "select user_id, display_name, role from app_user where active order by display_name")
+            if u["user_id"] not in barred and (not need or need & set(HUMAN_ROLES.get(u["role"], ())))]
+
+
 def check_guards(conn, case: dict, t: T, p, data: dict) -> None:
     w = wf(case)
     for g in t.guards:
@@ -109,16 +141,12 @@ def check_guards(conn, case: dict, t: T, p, data: dict) -> None:
             raise AppError("FORBIDDEN", f"'{t.label or t.action}' must be done by a signed-in person, not by "
                                         f"{p.kind} '{p.principal}'. Agents and tools never sign off.")
         elif g == "sod_audit":
-            workers = {r["actor"] for r in conn.execute(
-                "select distinct actor from case_event where case_id = %s and action = any(%s)", (case["case_id"], list(SOD_WORK_ACTIONS)))}
-            uploader = conn.execute("select ingested_by from document where document_id = %s", (case["document_id"],)).fetchone()
-            if p.principal in workers or (uploader and uploader["ingested_by"] == p.principal):
+            if p.principal in preparers(conn, case):
                 raise AppError("FORBIDDEN", "Separation of duties: you uploaded, corrected, waived or prepared this case, "
                                             "so someone else must approve it.")
         elif g == "sod_release":
             appr = live_approval(conn, case["case_id"], "audit")
-            workers = {r["actor"] for r in conn.execute(
-                "select distinct actor from case_event where case_id = %s and action = any(%s)", (case["case_id"], list(SOD_WORK_ACTIONS)))}
+            workers = workers_on(conn, case)
             if (appr and appr["actor"] == p.principal) or p.principal in workers:
                 raise AppError("FORBIDDEN", "Separation of duties: the person who approved or worked on this case cannot "
                                             "release its payment.")
@@ -181,9 +209,16 @@ def _apply(conn, case: dict, t: T, actor: str, actor_kind: str, reason: str | No
     conn.execute("update task set status = case when %s = 'system' then 'cancelled' else 'done' end, done_at = now(), "
                  "done_by = %s, note = %s where case_id = %s and status = 'open'",
                  (actor_kind, actor, f"{t.action} -> {t.dst}", cid))
-    _open_task(conn, {**case, "state": t.dst})
+    moved = {**case, "state": t.dst, "version": version}
+    if case["owner"] and t.dst in STATE_TASKS and case["owner"] not in {u["user_id"] for u in assignees(conn, moved)}:
+        conn.execute("update case_file set owner = null where case_id = %s", (cid,))  # they cannot do the new step
+        moved["owner"] = None
+    _open_task(conn, moved)
+    if t.by == AUDIT and reason:  # returned or rejected: the people who prepared it need the reason
+        notify(conn, tenant, f"role:{wf(case).owner_role}", cid,
+               f"{'Returned' if t.dst == 'exceptions' else 'Rejected'} by auditor {actor}: {reason} ({case['title']})")
     events.emit(conn, tenant, "case.entered", cid, f"enter:{cid}:{version}", {"state": t.dst, "version": version})
-    return {**case, "state": t.dst, "version": version}
+    return moved
 
 
 STATE_TASKS = {  # state -> (department or None = workflow's, task title, role to notify)
@@ -378,13 +413,15 @@ def evidence_hash(f: dict) -> str:
 
 # ---------------- assignment (not a state change) ----------------
 def assign(ctx: Ctx, case_id: str, user_id: str | None, version: int | None = None) -> dict:
-    if "case.work" not in ctx.p.scopes and "ticket.work" not in ctx.p.scopes:
-        raise AppError("FORBIDDEN", "Assigning cases needs case.work or ticket.work.")
     case = load(ctx.conn, case_id, lock=True)
+    if not can_assign(ctx.p, case):
+        raise AppError("FORBIDDEN", "Only people who can do this step, AP clerks and managers can assign it.")
     if version is not None and version != case["version"]:
         raise AppError("CONFLICT", "The case changed since you opened it. Reload and try again.")
     if user_id and not ctx.conn.execute("select 1 from app_user where user_id = %s and active", (user_id,)).fetchone():
         raise AppError("VALIDATION_ERROR", f"No active user {user_id!r} in this tenant.")
+    if user_id and user_id not in {u["user_id"] for u in assignees(ctx.conn, case)}:
+        raise AppError("VALIDATION_ERROR", f"{user_id} cannot take this step: their role does not allow it, or they prepared the case.")
     ctx.conn.execute("update case_file set owner = %s, version = version + 1, updated_at = now() where case_id = %s", (user_id, case_id))
     record_event(ctx.conn, case["tenant_id"], case_id, ctx.p.principal, "human" if ctx.p.human else ctx.p.kind, "assign",
            case["state"], case["state"], None, {"owner": user_id})

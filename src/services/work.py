@@ -113,6 +113,7 @@ def get_case(ctx: Ctx, case_id: str) -> dict:
                                          "state_meaning": w.states.get(case["state"]), "states": w.states,
                                          "exit_conditions": w.exit_conditions, "required_checks": list(w.required_checks)},
         "actions": actions,
+        "can_assign": C.can_assign(p, case), "assignees": C.assignees(conn, case) if C.can_assign(p, case) else [],
         "document": iso(doc, "received_at"),
         "segments": _segments(conn, case["document_id"]),
         "extraction": ({"fields": _masked(inv["extraction"]["fields"]),
@@ -213,11 +214,12 @@ def report(ctx: Ctx, kind: str) -> dict:
     return {"report": kind, "rows": [_row(r) for r in rows]}
 
 
-def audit_export(ctx: Ctx, limit: int = 5000) -> dict:
-    """The tenant's audit trail and case history with an independent re-check of both hash chains."""
+def audit_export(ctx: Ctx, limit: int = 50_000) -> dict:
+    """The tenant's audit trail and case history (the newest `limit` rows of each, oldest first) with an independent
+    re-check of both complete hash chains."""
     conn = ctx.conn
-    calls = conn.execute("select * from audit_event order by id limit %s", (limit,)).fetchall()
-    events = conn.execute("select * from case_event order by id limit %s", (limit,)).fetchall()
+    calls = conn.execute("select * from (select * from audit_event order by id desc limit %s) r order by id", (limit,)).fetchall()
+    events = conn.execute("select * from (select * from case_event order by id desc limit %s) r order by id", (limit,)).fetchall()
 
     def check(table: str, expr: str) -> dict:
         """Recompute every row's hash with the trigger's formula, then check the rows form one linear chain: no two rows
@@ -246,6 +248,7 @@ def audit_export(ctx: Ctx, limit: int = 5000) -> dict:
         return check("case_event", "prev_hash || '|' || tenant_id || '|' || case_id || '|' || ts::text || '|' || actor || '|' || "
                                    "action || '|' || coalesce(from_state, '') || '|' || coalesce(to_state, '') || '|' || "
                                    "coalesce(reason, '') || '|' || data::text")
-    return {"calls": [_row(r) for r in calls], "case_events": [_row(r) for r in events],
-            "verification": {"audit_chain": check_calls(), "case_event_chain": check_events()},
-            "exported_at": datetime.now(UTC).isoformat(), "truncated": len(calls) >= limit or len(events) >= limit}
+    chains = {"audit_chain": check_calls(), "case_event_chain": check_events()}
+    return {"calls": [_row(r) for r in calls], "case_events": [_row(r) for r in events], "verification": chains,
+            "exported_at": datetime.now(UTC).isoformat(),
+            "truncated": len(calls) < chains["audit_chain"]["rows"] or len(events) < chains["case_event_chain"]["rows"]}

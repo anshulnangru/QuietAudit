@@ -242,7 +242,7 @@ function renderNav() {
   markNav();
 }
 function markNav() {
-  const cur = location.hash || "#/";
+  const cur = (location.hash || "#/").replace(/^#\/cases\//, can("audit.decide") ? "#/audit/" : "#/cases/"); // an auditor opens cases from the audit queue
   for (const a of document.querySelectorAll("#nav a")) {
     const href = a.getAttribute("href");
     const on = href === "#/" ? cur === "#/" || cur === "#" : cur === href || cur.startsWith(href + "/") || cur.startsWith(href + "?");
@@ -824,7 +824,7 @@ async function viewCases(_, params, title = "Work queue") {
   const limit = 50, offset = Number(p.offset || 0);
   const data = await api("/v1/cases?" + qs({ state: p.state, workflow: p.workflow, department: p.department, q: p.q, mine: p.mine, open_only: p.open_only, limit, offset }));
   const allStates = [...new Set(Object.values(wf.workflows).flatMap((w) => Object.keys(w.states)))].sort();
-  const views = audit ? [["Waiting for audit", { state: "awaiting_audit" }], ["All cases", { state: "" }]]
+  const views = audit ? [["Waiting for audit", { state: "awaiting_audit" }], ["Assigned to me", { state: "awaiting_audit", mine: "true" }], ["All cases", { state: "" }]]
     : [["Open", { open_only: "true" }], ["Assigned to me", { mine: "true", open_only: "true" }], ["On hold", { state: "on_hold" }], ["All", {}]];
   const cur = (v) => ["state", "mine", "open_only"].every((k) => (v[k] || "") === (p[k] || "")) && !p.workflow && !p.department;
   const tabs = h("nav", { class: "seg", "aria-label": "Views" }, views.map(([l, v]) =>
@@ -852,7 +852,7 @@ async function viewCases(_, params, title = "Work queue") {
   return h("div", {}, head(title, can("write") && !audit ? h("a", { class: "btn", href: "#/upload" }, icon("upload"), "Add documents") : null),
     h("div", { class: "toolbar" }, tabs, find,
       h("details", { class: "filter-pop", open: nAdv > 0 }, h("summary", { class: "btn quiet" }, "Filters", nAdv ? h("span", { class: "nav-n", text: String(nAdv) }) : null), form),
-      h("button", { class: "btn quiet", type: "button", disabled: true, title: "Select several cases and act on them together" }, "Bulk actions", chip())),
+      audit ? null : h("button", { class: "btn quiet", type: "button", disabled: true, title: "Select several cases and act on them together" }, "Bulk actions", chip())),
     table(data.items, [["case_id", "Case"], ["title", "Title"], ["workflow", "Kind", (r) => (wf.workflows[r.workflow] || {}).title || r.workflow],
       ["state", "State"], ["priority", "Priority"], ["due_at", "Due"], ["amount", "Amount"], ["recommendation", "Suggests"],
       ["risk_flags", "Risk flags", (r) => (r.risk_flags || []).map((f) => h("span", { class: "badge b-warn", text: human(f) })).reduce((a, x) => (a.push(x, " "), a), [])],
@@ -868,15 +868,19 @@ async function viewCase(id) {
   const c = d.case, wf = d.workflow || {};
   const reload = () => route();
   const root = h("div", {});
+  const auditing = can("audit.decide");
+  const next = auditing ? await nextToAudit(c.case_id) : null;
+  if (/^(received|verifying|pre_audit)$/.test(c.state) || (c.state === "approved" && c.workflow !== "purchase_order")) refreshWhenMoved(c);
 
   // header
-  root.append(h("nav", { class: "crumbs", "aria-label": "Breadcrumb" }, h("a", { href: "#/cases", text: "Work queue" }), h("span", { "aria-hidden": "true", text: "/" }), h("span", { text: c.case_id })));
+  root.append(h("nav", { class: "crumbs", "aria-label": "Breadcrumb" }, h("a", { href: auditing ? "#/audit" : "#/cases", text: auditing ? "Audit queue" : "Work queue" }), h("span", { "aria-hidden": "true", text: "/" }), h("span", { text: c.case_id }),
+    next ? h("a", { href: `#/cases/${encodeURIComponent(next)}`, class: "next", text: "Next in queue" }) : null));
   add(root, [h("div", { class: "case-head" },
     h("div", {}, h("h1", { text: c.title || c.case_id }),
       h("div", { class: "case-meta" }, h("span", { class: "mono", text: c.case_id }), h("span", { text: wf.title || c.workflow }),
         wf.department ? h("span", { text: typeof wf.department === "string" ? wf.department : human(c.department) }) : null,
         prioBadge(c.priority), c.due_at ? h("span", {}, "Due ", dueCell(c)) : null, c.supplier_id ? h("span", { text: `Supplier ${c.supplier_id}` }) : null)),
-    h("div", {}, c.amount != null ? h("div", { class: "amount", text: money(c.amount, c.currency) }) : null, ownerBox(c, reload)))]);
+    h("div", {}, c.amount != null ? h("div", { class: "amount", text: money(c.amount, c.currency) }) : null, ownerBox(d, reload)))]);
   add(root, [h("p", { class: "state-line" }, stateBadge(c.state), " ", h("b", { text: wf.state_meaning || "" }),
     c.hold_reason ? h("span", { class: "err", text: ` On hold: ${c.hold_reason}` }) : null)]);
 
@@ -888,7 +892,8 @@ async function viewCase(id) {
     h("div", { class: "who-said", id: "slip-h", text: "System recommendation. It informs; a person decides." }),
     h("div", { class: "rec", text: rec ? human(rec) : "No recommendation yet" }),
     chk.run_no ? h("div", { class: "small muted", text: `From check run ${chk.run_no}${chk.created_at ? ", " + fmtDate(chk.created_at) : ""}` }) : null,
-    flags.length ? h("div", { class: "flags" }, flags.map((f) => h("span", { class: "badge b-warn", text: human(f) }))) : null);
+    flags.length ? h("div", { class: "flags" }, flags.map((f) => h("span", { class: "badge b-warn", text: human(f) }))) : null,
+    c.state === "awaiting_audit" ? agentNote(d) : null);
   const signoff = h("section", { class: "signoff", "aria-labelledby": "so-h" }, h("div", { class: "who-said", id: "so-h", text: "Human decisions" }),
     stamps(d.approvals), actionBar(d, reload));
   root.append(h("div", { class: "decide" }, slip, signoff));
@@ -908,15 +913,40 @@ async function viewCase(id) {
   root.append(tabbed(tabs, "case"));
   return root;
 }
-function ownerBox(c, reload) {
-  const assign = async (user_id) => { await attempt(() => api(`/v1/cases/${encodeURIComponent(c.case_id)}/assign`, { method: "POST", body: { user_id, version: c.version } }), user_id ? `Assigned to ${user_id}.` : "Unassigned."); reload(); };
-  return h("div", { class: "small", }, h("div", { text: c.owner ? `Assigned to ${c.owner}` : "Not assigned" }),
-    h("div", { class: "row" },
-      c.owner !== S.me.user_id ? h("button", { class: "link", type: "button", text: "Assign to me", onclick: () => assign(S.me.user_id) }) : null,
-      h("button", { class: "link", type: "button", text: "Assign to someone", onclick: async () => {
-        const v = await ask("Assign case", [{ name: "user_id", label: "User name", required: true }], { submit: "Assign" }); if (v) assign(v.user_id);
-      } }),
-      c.owner ? h("button", { class: "link", type: "button", text: "Unassign", onclick: () => assign(null) }) : null));
+/* the next case waiting for an audit decision, most urgent first (null when this is the only one) */
+async function nextToAudit(id) {
+  const q = await api("/v1/cases?" + qs({ state: "awaiting_audit", limit: 200 })).catch(() => ({ items: [] }));
+  const ids = q.items.map((r) => r.case_id), rest = ids.filter((x) => x !== id);
+  return ids[ids.indexOf(id) + 1] || rest[0] || null;
+}
+/* the system is working on this case: look again every 2 seconds for a minute, and redraw once it has moved */
+function refreshWhenMoved(c, tries = 30) {
+  setTimeout(async () => {
+    if (S.caseId !== c.case_id || !tries) return;
+    const now = await api(`/v1/cases/${encodeURIComponent(c.case_id)}`).catch(() => null);
+    if (S.caseId !== c.case_id) return;
+    if (now && now.case.state !== c.state && !$("#dlg").open) route(); else refreshWhenMoved(c, tries - 1);
+  }, 2000);
+}
+function agentNote(d) {
+  const e = (d.timeline || []).filter((x) => x.action === "pre_audit_done").pop();
+  if (!e || !e.data || !(e.data.summary || []).length) return null;
+  return h("div", { class: "agent-note" }, h("h3", { text: "Agent's pre-audit summary" }),
+    e.data.narrative ? h("p", { text: e.data.narrative }) : null,
+    h("ul", { class: "small" }, e.data.summary.map((x) => h("li", { text: x }))));
+}
+function ownerBox(d, reload) {
+  const c = d.case, people = d.assignees || [];
+  const name = (id) => (people.find((u) => u.user_id === id) || { display_name: id }).display_name;
+  const assign = async (user_id) => { await attempt(() => api(`/v1/cases/${encodeURIComponent(c.case_id)}/assign`, { method: "POST", body: { user_id, version: c.version } }), user_id ? `Assigned to ${name(user_id)}.` : "Unassigned."); reload(); };
+  return h("div", { class: "small", }, h("div", { text: c.owner ? `Assigned to ${name(c.owner)}` : "Not assigned" }),
+    d.can_assign ? h("div", { class: "row" },
+      c.owner !== S.me.user_id && people.some((u) => u.user_id === S.me.user_id) ? h("button", { class: "link", type: "button", text: "Assign to me", onclick: () => assign(S.me.user_id) }) : null,
+      people.length ? h("button", { class: "link", type: "button", text: "Assign to someone", onclick: async () => {
+        const v = await ask("Assign case", [{ name: "user_id", label: "Person", type: "select", required: true, value: c.owner, options: people.map((u) => [u.user_id, u.display_name]) }],
+          { submit: "Assign", intro: "Only people who can do the current step are listed." }); if (v) assign(v.user_id);
+      } }) : null,
+      c.owner ? h("button", { class: "link", type: "button", text: "Unassign", onclick: () => assign(null) }) : null) : null);
 }
 function stamps(approvals) {
   const list = approvals || [];
@@ -988,6 +1018,12 @@ async function runAction(d, a, reload, preset = {}) {
   try {
     const out = await api(`/v1/cases/${encodeURIComponent(c.case_id)}/actions`, { method: "POST", body: { action: a.action, reason: reason || null, version: c.version, data } });
     toast(`${a.label || human(a.action)}: done. Now ${human(out.state)}.`);
+    if (/^audit_/.test(a.action)) {
+      loadCounts();
+      const next = await nextToAudit(c.case_id);
+      location.hash = next ? `#/cases/${encodeURIComponent(next)}` : "#/audit";
+      return;
+    }
   } catch (e) {
     if (e.status === 409 || e.code === "CONFLICT") toast(`${e.message} The case was reloaded; check it and try again.`, true);
     else if (e.status !== 401) toast(e.message, true);
@@ -1328,7 +1364,9 @@ async function auditExport() {
   if (!out) return;
   saveBlob(new Blob([JSON.stringify(out, null, 2)], { type: "application/json" }), `audit-${S.me.tenant_id}-${new Date().toISOString().slice(0, 10)}.json`);
   const v = out.verification || out.verify || out.chains;
-  toast(v ? `Audit trail exported. Chain check: ${JSON.stringify(v)}` : "Audit trail exported.");
+  const broken = Object.values(v || {}).some((x) => !x.ok);
+  toast(`Audit trail exported. ${broken ? "Warning: the history check found altered or missing entries. See \"verification\" in the file." : "The history is intact."}`
+    + (out.truncated ? " Only the newest entries are in the file; older ones were left out." : ""), broken || out.truncated);
 }
 
 // ---------- workflows ----------
